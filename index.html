@@ -1,0 +1,817 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>2D Mine — Enemies & Lighting</title>
+<style>
+  :root{ --ui-bg: rgba(0,0,0,0.5); --fg:#fff; --accent:#ffd54f; }
+  html,body{height:100%;margin:0;background:#78bce6;font-family:Inter,system-ui,Segoe UI,Roboto,monospace;}
+  #wrap{position:relative;height:100vh;display:flex;align-items:center;justify-content:center;}
+  canvas{image-rendering:pixelated;border:4px solid #222;box-shadow:0 12px 30px rgba(0,0,0,0.4);}
+  #ui{position:absolute;left:12px;top:12px;background:var(--ui-bg);color:var(--fg);padding:10px;border-radius:8px;min-width:260px}
+  #ui h1{margin:0 0 6px 0;font-size:16px}
+  #inventory{display:flex;gap:6px;margin-top:8px;flex-wrap:wrap}
+  .slot{width:34px;height:34px;border-radius:6px;background:rgba(255,255,255,0.04);display:flex;align-items:center;justify-content:center;border:2px solid transparent;cursor:pointer;position:relative}
+  .slot.selected{border-color:var(--accent);box-shadow:0 0 12px rgba(255,213,79,0.35)}
+  .count{position:absolute;right:4px;bottom:2px;font-size:12px;color:white;text-shadow:0 1px 2px #000}
+  #craftUI{margin-top:10px;background:rgba(0,0,0,0.2);padding:8px;border-radius:6px}
+  #hudRight{position:absolute;right:12px;top:12px;background:var(--ui-bg);color:var(--fg);padding:10px;border-radius:8px}
+  #fps{position:absolute;right:12px;bottom:12px;background:var(--ui-bg);color:var(--fg);padding:8px;border-radius:8px}
+  #toast{position:absolute;left:50%;top:12px;transform:translateX(-50%);background:rgba(0,0,0,0.75);color:white;padding:8px 12px;border-radius:8px;display:none}
+  button.small{padding:6px 8px;border-radius:6px;border:none;background:#333;color:white;cursor:pointer}
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="game" width="1024" height="576" tabindex="0"></canvas>
+
+  <div id="ui">
+    <h1>2D Mine — Enemies & Lighting</h1>
+    <div>Move: A/D or ←/→ • Jump: W / Space • Right hold = mine • Left click = place • Double-click to pick up nearby drops</div>
+    <div id="inventory"></div>
+    <div id="craftUI"><strong>Crafting</strong><ul id="recipeList"></ul><button id="craftBtn" class="small" disabled>Craft</button></div>
+    <div style="margin-top:8px">
+      <button id="saveBtn" class="small">Save</button>
+      <button id="loadBtn" class="small">Load</button>
+      <button id="resetBtn" class="small">Reset</button>
+    </div>
+  </div>
+
+  <div id="hudRight">
+    <div><strong>Health</strong> <span id="healthVal">100</span></div>
+    <div style="margin-top:6px"><strong>Tool</strong> <span id="toolName">None</span></div>
+    <div style="font-size:13px;margin-top:4px">Durability: <span id="toolDur">—</span></div>
+    <div style="margin-top:8px">Enemies alive: <span id="enemyCount">0</span></div>
+    <div style="font-size:12px;margin-top:8px;color:#ddd">Place a torch (block slot: torch) to light up dark areas.</div>
+  </div>
+
+  <div id="fps">FPS: 0</div>
+  <div id="toast"></div>
+</div>
+
+<script>
+/*
+  Enhanced demo: enemies + lighting + drops + combat feedback
+  - Save/load world & inventory
+  - Zombies spawn in dark (night or caves)
+  - Torches provide light radius
+*/
+
+(() => {
+  // Canvas
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+  const W = canvas.width, H = canvas.height;
+
+  // Constants
+  const TILE = 32;
+  const WORLD_W = 140, WORLD_H = 80;
+
+  // Tile codes
+  const T = { AIR:0, DIRT:1, GRASS:2, STONE:3, WATER:4, WOOD:5, LEAVES:6, COAL:7, SAND:8, TORCH:9 };
+
+  // Textures
+  function makeTex(color,noisy=false){
+    const c = document.createElement('canvas'); c.width=c.height=TILE;
+    const g = c.getContext('2d');
+    g.fillStyle = color; g.fillRect(0,0,TILE,TILE);
+    if(noisy) for(let i=0;i<80;i++){ g.fillStyle='rgba(0,0,0,0.03)'; g.fillRect(Math.random()*TILE, Math.random()*TILE,1,1); }
+    g.strokeStyle='rgba(0,0,0,0.08)'; g.strokeRect(0.5,0.5,TILE-1,TILE-1);
+    return c;
+  }
+  const textures = {
+    [T.DIRT]: makeTex('#7b5a2f', true),
+    [T.GRASS]: makeTex('#3aa055', true),
+    [T.STONE]: makeTex('#7f7f7f', true),
+    [T.WATER]: makeTex('#3aaaff'),
+    [T.WOOD]: makeTex('#a16136', true),
+    [T.LEAVES]: makeTex('#2e8b57', true),
+    [T.COAL]: makeTex('#2b2b2b', true),
+    [T.SAND]: makeTex('#e5d6a7', true),
+    [T.TORCH]: (function(){
+      const c = document.createElement('canvas'); c.width=c.height=TILE;
+      const g = c.getContext('2d'); g.fillStyle='#552b1a'; g.fillRect(12,10,8,12); g.fillStyle='#ffb84d'; g.beginPath(); g.arc(16,8,6,0,Math.PI*2); g.fill();
+      return c;
+    })()
+  };
+
+  // World: flat array
+  const world = { width:WORLD_W, height:WORLD_H, tiles:new Uint8Array(WORLD_W*WORLD_H),
+    get(x,y){ if(x<0||y<0||x>=this.width||y>=this.height) return T.AIR; return this.tiles[x + y*this.width]; },
+    set(x,y,v){ if(x<0||y<0||x>=this.width||y>=this.height) return; this.tiles[x + y*this.width] = v; }
+  };
+
+  // Procedural generation (heights, lakes, trees)
+  function generate(seed=1234){
+    function pseudo(n){ return Math.abs(Math.sin(n*9301+seed)*43758.5453)%1; }
+    const heights = new Array(WORLD_W);
+    for(let x=0;x<WORLD_W;x++){
+      const a = Math.floor(3*Math.sin(x*0.18));
+      const b = Math.floor(3*Math.cos(x*0.07));
+      heights[x] = 18 + a + b + Math.floor(pseudo(x)*2);
+    }
+    for(let x=0;x<WORLD_W;x++){
+      for(let y=0;y<WORLD_H;y++){
+        if(y > heights[x] + 6) world.set(x,y,T.STONE);
+        else if(y > heights[x]) { if(Math.random() < 0.02) world.set(x,y,T.COAL); else world.set(x,y,T.DIRT); }
+        else if(y === heights[x]) world.set(x,y, (x%28<5) ? T.SAND : T.GRASS );
+        else world.set(x,y,T.AIR);
+      }
+    }
+    // lakes
+    for(let i=0;i<12;i++){
+      const cx = Math.floor(Math.random()*(WORLD_W-20))+10;
+      const rw = 4 + Math.floor(Math.random()*10);
+      const depth = 2 + Math.floor(Math.random()*6);
+      for(let dx=-rw; dx<=rw; dx++){
+        const x = cx+dx; if(x<0||x>=WORLD_W) continue;
+        for(let d=0; d<depth - Math.abs(dx)/2; d++){
+          world.set(x, heights[x] + 1 + d, T.WATER);
+        }
+      }
+    }
+    // trees
+    for(let i=0;i<140;i++){
+      const x = Math.floor(Math.random()*WORLD_W);
+      const s = findSurface(x);
+      if(s && world.get(x,s)===T.GRASS && Math.random()<0.12){
+        for(let h=0;h<4;h++) world.set(x, s-h, T.WOOD);
+        for(let dx=-2; dx<=2; dx++){
+          for(let dy=-4; dy<=-2; dy++){
+            if(Math.abs(dx)+Math.abs(dy)<=3) world.set(x+dx, s+dy, T.LEAVES);
+          }
+        }
+      }
+    }
+  }
+  generate();
+
+  function findSurface(x){
+    for(let y=0;y<WORLD_H;y++) if(world.get(x,y)!==T.AIR && world.get(x,y)!==T.WATER) return y;
+    return null;
+  }
+
+  // Inventory + crafted items
+  const inventory = { [T.DIRT]: 24, [T.GRASS]: 8, [T.WOOD]: 10, [T.COAL]: 0, planks:0, sticks:0, wooden_pickaxe:0, torch:4 };
+  let selectedSlot = T.DIRT;
+
+  // Tool State
+  const toolState = { current: null, durability: 0 };
+
+  // Player
+  const player = { x: 24*TILE, y: 12*TILE, w:28, h:36, vx:0, vy:0, grounded:false, mining:false, mineTarget:null, mineProgress:0, mineMax:40, health:100 };
+
+  // Entities: zombies
+  const mobs = []; // {x,y,w,h,vx,vy,hp,aggro}
+
+  // Drops on ground
+  const drops = []; // {x,y,vx,vy,tile,ttl}
+
+  // Particles
+  const particles = [];
+
+  // Time: supports day/night cycle
+  let globalTime = 0; // will increment
+
+  // Camera
+  const camera = { x:0, y:0 };
+
+  // Input
+  const keys = { left:false, right:false, jump:false };
+  window.addEventListener('keydown', e=>{
+    if(e.code==='KeyA'||e.code==='ArrowLeft') keys.left=true;
+    if(e.code==='KeyD'||e.code==='ArrowRight') keys.right=true;
+    if(e.code==='Space'||e.code==='KeyW'||e.code==='ArrowUp') keys.jump=true;
+    if(e.code==='KeyF') toggleFullscreen();
+  });
+  window.addEventListener('keyup', e=>{
+    if(e.code==='KeyA'||e.code==='ArrowLeft') keys.left=false;
+    if(e.code==='KeyD'||e.code==='ArrowRight') keys.right=false;
+    if(e.code==='Space'||e.code==='KeyW'||e.code==='ArrowUp') keys.jump=false;
+  });
+
+  // Mouse
+  let mouseX=0, mouseY=0, rightDown=false;
+  canvas.addEventListener('mousemove', e=>{
+    const r = canvas.getBoundingClientRect();
+    mouseX = e.clientX - r.left;
+    mouseY = e.clientY - r.top;
+  });
+  canvas.addEventListener('mousedown', e=>{
+    if(e.button===2){ rightDown=true; startMine(); e.preventDefault(); }
+    if(e.button===0){ placeBlock(); }
+  });
+  canvas.addEventListener('mouseup', e=>{
+    if(e.button===2){ rightDown=false; player.mining=false; player.mineTarget=null; player.mineProgress=0; }
+  });
+  canvas.addEventListener('contextmenu', e=>e.preventDefault());
+  canvas.focus();
+
+  // Basic sound helper
+  const AudioCtx = window.AudioContext || window.webkitAudioContext;
+  const audioCtx = new AudioCtx();
+  function beep(freq=440, dur=80, type='sine'){
+    if(audioCtx.state === 'suspended') audioCtx.resume();
+    const o = audioCtx.createOscillator();
+    const g = audioCtx.createGain();
+    o.type = type; o.frequency.value = freq;
+    o.connect(g); g.connect(audioCtx.destination);
+    g.gain.setValueAtTime(0.12, audioCtx.currentTime);
+    o.start(); o.stop(audioCtx.currentTime + dur/1000);
+  }
+
+  // Tool effectiveness
+  const toolEffectiveness = { wooden_pickaxe: { speedMul: 0.45, worksOn: [T.STONE, T.COAL] } };
+
+  // Crafting recipes
+  const recipes = [
+    { id:'planks', name:'Planks', requires:{ [T.WOOD]:1 }, produces:{ planks:4 } },
+    { id:'sticks', name:'Sticks', requires:{ planks:2 }, produces:{ sticks:4 } },
+    { id:'wooden_pickaxe', name:'Wooden Pickaxe', requires:{ sticks:2, planks:3 }, produces:{ wooden_pickaxe:1 } },
+    { id:'torch', name:'Torch', requires:{ sticks:1, coal:1 }, produces:{ torch:4 } }
+  ];
+
+  // UI elements
+  const invElem = document.getElementById('inventory');
+  const recipeList = document.getElementById('recipeList');
+  const craftBtn = document.getElementById('craftBtn');
+  const healthVal = document.getElementById('healthVal');
+  const toolNameEl = document.getElementById('toolName');
+  const toolDurEl = document.getElementById('toolDur');
+  const enemyCountEl = document.getElementById('enemyCount');
+
+  // Build UI
+  function buildInventoryUI(){
+    invElem.innerHTML = '';
+    const order = [T.DIRT, T.GRASS, T.WOOD, T.COAL, 'planks','sticks','wooden_pickaxe','torch'];
+    order.forEach(k=>{
+      const slot = document.createElement('div'); slot.className='slot';
+      if(k === selectedSlot) slot.classList.add('selected');
+      const icon = document.createElement('canvas'); icon.width = icon.height = 28;
+      const g = icon.getContext('2d'); g.imageSmoothingEnabled = false;
+      if(typeof k === 'number'){
+        if(textures[k]) g.drawImage(textures[k], 0, 0, 28, 28);
+      } else {
+        g.fillStyle='#222'; g.fillRect(0,0,28,28); g.fillStyle='#fff'; g.font='8px monospace'; g.fillText(k.replace('_',' '),1,15);
+      }
+      slot.appendChild(icon);
+      const cnt = document.createElement('div'); cnt.className='count'; cnt.textContent = inventory[k]||0;
+      slot.appendChild(cnt);
+      slot.onclick = ()=>{ selectedSlot = k; buildInventoryUI(); updateHUD(); };
+      invElem.appendChild(slot);
+    });
+  }
+  buildInventoryUI();
+
+  // Build crafting
+  function buildCraftUI(){
+    recipeList.innerHTML = '';
+    recipes.forEach((r, i)=>{
+      const li = document.createElement('li'); li.style.margin = '6px 0';
+      li.style.cursor = 'pointer';
+      li.textContent = r.name + ' ( ' + Object.entries(r.requires).map(([k,v])=>{
+        const label = typeof k === 'number' ? ['Air','Dirt','Grass','Stone','Water','Wood','Leaves','Coal','Sand','Torch'][k] || k : k;
+        return `${v} ${label}`;
+      }).join(', ') + ' )';
+      li.onclick = ()=>{ selectedRecipeIndex = i; updateCraftUI(); };
+      recipeList.appendChild(li);
+    });
+  }
+  let selectedRecipeIndex = null;
+  function canCraft(r){
+    for(const k in r.requires) if((inventory[k]||0) < r.requires[k]) return false;
+    return true;
+  }
+  function updateCraftUI(){ Array.from(recipeList.children).forEach((el,idx)=> el.style.background = (idx===selectedRecipeIndex)?'rgba(255,213,79,0.12)':'' ); craftBtn.disabled = selectedRecipeIndex === null || !canCraft(recipes[selectedRecipeIndex]); }
+  craftBtn.addEventListener('click', ()=>{
+    if(selectedRecipeIndex === null) return;
+    const r = recipes[selectedRecipeIndex];
+    if(!canCraft(r)) return;
+    for(const k in r.requires) inventory[k] -= r.requires[k];
+    for(const k in r.produces) inventory[k] = (inventory[k]||0) + r.produces[k];
+    if(r.produces.wooden_pickaxe){ toolState.current = 'wooden_pickaxe'; toolState.durability = 60; inventory.wooden_pickaxe = (inventory.wooden_pickaxe||0)+1; }
+    buildInventoryUI(); updateHUD(); beep(880,100,'triangle'); saveSlotState();
+  });
+  buildCraftUI();
+
+  // Save/load world (tiles + player + inventory + tool + mobs + torches)
+  const SAVE_KEY = '2dm_enemies_lighting_v1';
+  function saveWorld(){
+    try{
+      const payload = { tiles:Array.from(world.tiles), player:{x:player.x,y:player.y}, inventory, toolState, mobs, drops };
+      localStorage.setItem(SAVE_KEY, JSON.stringify(payload));
+      showToast('Saved');
+    }catch(e){ showToast('Save failed'); }
+  }
+  function loadWorld(){
+    const raw = localStorage.getItem(SAVE_KEY);
+    if(!raw){ showToast('No save'); return; }
+    try{
+      const p = JSON.parse(raw);
+      if(p.tiles && p.tiles.length === world.tiles.length) world.tiles = Uint8Array.from(p.tiles);
+      if(p.player){ player.x = p.player.x; player.y = p.player.y; }
+      if(p.inventory){ for(const k in p.inventory) inventory[k] = p.inventory[k]; }
+      if(p.toolState){ toolState.current = p.toolState.current; toolState.durability = p.toolState.durability; }
+      if(p.mobs) { mobs.length = 0; p.mobs.forEach(m => mobs.push(m)); }
+      if(p.drops) { drops.length = 0; p.drops.forEach(d => drops.push(d)); }
+      buildInventoryUI(); updateHUD(); showToast('Loaded');
+    }catch(e){ showToast('Load failed'); }
+  }
+  document.getElementById('saveBtn').onclick = saveWorld;
+  document.getElementById('loadBtn').onclick = loadWorld;
+  document.getElementById('resetBtn').onclick = ()=>{ localStorage.removeItem(SAVE_KEY); localStorage.removeItem(SLOT_STATE_KEY); location.reload(); };
+
+  // SLOT STATE (inventory & tool) save key
+  const SLOT_STATE_KEY = '2dm_slot_state_v1';
+  function saveSlotState(){ try{ localStorage.setItem(SLOT_STATE_KEY, JSON.stringify({inventory, toolState})); }catch(e){} }
+  function loadSlotState(){ try{ const raw=localStorage.getItem(SLOT_STATE_KEY); if(raw){ const p=JSON.parse(raw); if(p.inventory){ for(const k in p.inventory) inventory[k] = p.inventory[k]; } if(p.toolState) { toolState.current = p.toolState.current; toolState.durability = p.toolState.durability; } } }catch(e){} }
+  loadSlotState();
+
+  // spawn zombie
+  function spawnZombie(x,y){
+    mobs.push({ x:x*TILE, y:y*TILE, w:24, h:28, vx:0, vy:0, hp:18, aggro:false, lastAttack:0 });
+  }
+
+  // spawn initial mobs (some at edges)
+  for(let i=0;i<6;i++){
+    const x = Math.floor(Math.random()*WORLD_W);
+    const s = findSurface(x);
+    if(s && world.get(x,s)===T.GRASS) spawnZombie(x, s-1);
+  }
+
+  // utility: show toast
+  const toast = document.getElementById('toast');
+  function showToast(msg, t=1400){ toast.style.display='block'; toast.textContent = msg; clearTimeout(toast.timer); toast.timer = setTimeout(()=>{ toast.style.opacity='0'; setTimeout(()=>{ toast.style.display='none'; toast.style.opacity='1'; },300); }, t); }
+
+  // mining functions
+  function startMine(){
+    const tx = Math.floor((mouseX + camera.x)/TILE), ty = Math.floor((mouseY + camera.y)/TILE);
+    if(world.get(tx,ty) === T.AIR || world.get(tx,ty) === T.TORCH) return;
+    player.mining = true; player.mineTarget = [tx,ty]; player.mineProgress = 0;
+    const base = (world.get(tx,ty) === T.STONE || world.get(tx,ty) === T.COAL) ? 80 : 36;
+    let adjusted = base;
+    if(toolState.current && toolEffectiveness[toolState.current]){
+      const eff = toolEffectiveness[toolState.current];
+      if(eff.worksOn.includes(world.get(tx,ty))) adjusted = Math.floor(base * eff.speedMul);
+    }
+    player.mineMax = Math.max(6, adjusted);
+  }
+
+  function collectMine(tx,ty){
+    const tile = world.get(tx,ty);
+    if(tile === T.AIR) return;
+    world.set(tx,ty, T.AIR);
+    drops.push({ x: tx*TILE + TILE*0.5, y: ty*TILE + TILE*0.5, vx:(Math.random()-0.5)*1.2, vy:-2.0, tile, ttl:600 });
+    // use tool
+    if(toolState.current){
+      const tool=toolState.current;
+      if(toolEffectiveness[tool] && toolEffectiveness[tool].worksOn.includes(tile)){
+        toolState.durability = Math.max(0, toolState.durability - 1);
+        if(toolState.durability <= 0){ showToast(tool + ' broke'); toolState.current = null; toolState.durability = 0; }
+      }
+    }
+    saveSlotState();
+  }
+
+  // place block (left click)
+  function placeBlock(){
+    const tx = Math.floor((mouseX + camera.x)/TILE), ty = Math.floor((mouseY + camera.y)/TILE);
+    if(typeof selectedSlot === 'number'){
+      if(inventory[selectedSlot] && inventory[selectedSlot] > 0 && world.get(tx,ty) === T.AIR){
+        // don't place inside player
+        const rect = { x: tx*TILE, y: ty*TILE, w:TILE, h:TILE };
+        if(!(player.x + player.w > rect.x && player.x < rect.x + rect.w && player.y + player.h > rect.y && player.y < rect.y + rect.h)){
+          // If placing torch, store tile as TORCH and visually show it (special)
+          if(selectedSlot === 'torch' || selectedSlot === T.TORCH){
+            world.set(tx,ty, T.TORCH);
+            inventory['torch'] = Math.max(0,(inventory['torch']||0)-1);
+          } else {
+            world.set(tx,ty, selectedSlot);
+            inventory[selectedSlot] = Math.max(0, inventory[selectedSlot] - 1);
+          }
+          buildInventoryUI(); beep(520,70,'square'); saveSlotState();
+        }
+      }
+    } else {
+      showToast('Select a block slot to place');
+    }
+  }
+
+  // Input wiring
+  canvas.addEventListener('dblclick', ()=> {
+    // pick up nearby drops
+    const px = player.x + player.w/2, py = player.y + player.h/2;
+    for(let i=drops.length-1;i>=0;i--){
+      const d = drops[i];
+      const dist2 = (d.x - px)*(d.x-px) + (d.y - py)*(d.y-py);
+      if(dist2 < 64*64){
+        inventory[d.tile] = (inventory[d.tile]||0) + 1;
+        drops.splice(i,1);
+        buildInventoryUI(); saveSlotState(); beep(900,80,'triangle');
+      }
+    }
+  });
+
+  // particle helper
+  function spawnParticles(x,y,color='#cda86b'){
+    for(let i=0;i<12;i++) particles.push({ x:x*TILE+TILE/2, y:y*TILE+TILE/2, vx:(Math.random()-0.5)*2, vy:-1 - Math.random()*1.5, life: 20 + Math.random()*20, color });
+  }
+
+  // mobs AI and combat
+  function updateMobs(dt){
+    // spawn at night in random dark places
+    const isNight = getLightLevel(player.x + player.w/2, player.y + player.h/2) < 0.25;
+    if(isNight && Math.random() < 0.003) {
+      const x = Math.floor(Math.random()*(WORLD_W-6))+3;
+      const s = findSurface(x);
+      if(s && world.get(x,s)===T.GRASS) spawnZombie(x, s-1);
+    }
+    for(let i=mobs.length-1;i>=0;i--){
+      const m = mobs[i];
+      // gravity
+      m.vy += 0.7;
+      // basic pursuit if player within radius
+      const dx = (player.x - m.x);
+      const dist = Math.hypot(dx, player.y - m.y);
+      if(dist < 400){
+        m.vx += Math.sign(dx) * 0.02;
+        // aggro if very close
+        if(Math.abs(dx) < 140) m.aggro = true;
+      } else {
+        m.vx += (Math.random()-0.5)*0.04;
+      }
+      m.vx *= 0.86;
+      // move & collisions
+      let nx = m.x + m.vx;
+      let ny = m.y + m.vy;
+      // horizontal collision
+      let collX = false;
+      for(let yy=0; yy<m.h; yy+=TILE/2){
+        const tx = Math.floor((nx + (m.vx>0?m.w:0))/TILE);
+        const ty = Math.floor((m.y + yy)/TILE);
+        if(blockSolid(world.get(tx,ty))) { collX=true; break; }
+      }
+      if(!collX) m.x = nx; else m.vx = 0;
+      // vertical collision
+      let collY = false;
+      for(let xx=0; xx<m.w; xx+=TILE/2){
+        const tx = Math.floor((m.x + xx)/TILE);
+        const ty = Math.floor((ny + (m.vy>0?m.h:0))/TILE);
+        if(blockSolid(world.get(tx,ty))) { collY = true; if(m.vy>0) m.onGround = true; break; }
+      }
+      if(!collY) { m.y = ny; m.onGround = false; } else { if(m.vy>0) m.y = Math.floor((ny + m.h)/TILE)*TILE - m.h; m.vy = 0; }
+
+      // attack player if close
+      const px = player.x + player.w/2, py = player.y + player.h/2;
+      const mdist = Math.hypot(m.x - player.x, m.y - player.y);
+      if(mdist < 32 && (Date.now() - (m.lastAttack || 0) > 700)){
+        player.health -= 8;
+        m.lastAttack = Date.now();
+        // screen hit effect
+        flashHit();
+        beep(160,180,'sawtooth');
+        if(player.health <= 0){ player.health = 0; showToast('You died — reload to restart',4000); }
+      }
+      // death
+      if(m.hp <= 0){ // drop coal
+        drops.push({ x: m.x + m.w/2, y: m.y + m.h/2, vx:(Math.random()-0.5)*1.5, vy:-2, tile:T.COAL, ttl:600 });
+        mobs.splice(i,1);
+        beep(300,120,'square');
+      }
+    }
+  }
+
+  function blockSolid(id){ return id !== T.AIR && id !== T.WATER; }
+
+  // lighting system: compute ambient light (0..1) at a point
+  // torches (T.TORCH) contribute radius light. Player has small light radius at all times (like torch on player).
+  function getLightLevel(worldX, worldY){
+    // approximate: base day-night ambient + torch proximity + player glow
+    const dayCycle = (Math.cos(globalTime * 0.00025) * 0.5 + 0.5); // 0..1 (day high)
+    let ambient = dayCycle; // daytime bright
+    // torches
+    const px = worldX, py = worldY;
+    let torchBoost = 0;
+    // search nearby tiles for torches
+    const r = 10;
+    const cx = Math.floor(px / TILE), cy = Math.floor(py / TILE);
+    for(let dy=-r; dy<=r; dy++){
+      for(let dx=-r; dx<=r; dx++){
+        const tx = cx + dx, ty = cy + dy;
+        if(tx < 0 || ty < 0 || tx >= WORLD_W || ty >= WORLD_H) continue;
+        if(world.get(tx,ty) === T.TORCH){
+          const dd = Math.hypot((tx*TILE+TILE/2) - px, (ty*TILE+TILE/2) - py);
+          const val = Math.max(0, 120 - dd) / 120;
+          torchBoost = Math.max(torchBoost, val);
+        }
+      }
+    }
+    // player glow
+    const pd = Math.hypot((player.x + player.w/2) - px, (player.y + player.h/2) - py);
+    const playerGlow = Math.max(0, 120 - pd) / 220;
+    const light = Math.min(1, ambient + torchBoost + playerGlow*0.9);
+    return light;
+  }
+
+  // flash effect on hit
+  let hitFlash = 0;
+  function flashHit(){ hitFlash = 0.6; setTimeout(()=>{ hitFlash = 0; }, 220); }
+
+  // update all world simulation each frame
+  let last = performance.now(), fpsCounter=0, fpsNow=performance.now();
+  function loop(now){
+    const dt = Math.min(40, now - last); last = now;
+    update(dt);
+    render();
+    fpsCounter++;
+    if(now - fpsNow >= 1000){ document.getElementById('fps').textContent = 'FPS: ' + fpsCounter; fpsCounter=0; fpsNow = now; }
+    requestAnimationFrame(loop);
+  }
+  requestAnimationFrame(loop);
+
+  // update step
+  function update(dt){
+    globalTime += dt;
+    // player physics
+    if(keys.left) player.vx -= 0.35;
+    if(keys.right) player.vx += 0.35;
+    player.vx *= 0.86;
+    player.vx = Math.max(Math.min(player.vx, 6), -6);
+    player.vy += 0.98;
+    if(keys.jump && player.grounded){ player.vy = -14; player.grounded=false; keys.jump=false; beep(760,90,'triangle'); }
+
+    // horizontal collision
+    let nx = player.x + player.vx;
+    let collX = false;
+    for(let yy=0; yy<player.h; yy += TILE/2){
+      const tx = Math.floor((nx + (player.vx>0?player.w:0))/TILE);
+      const ty = Math.floor((player.y + yy)/TILE);
+      if(blockSolid(world.get(tx,ty))) { collX = true; break; }
+    }
+    if(!collX) player.x = nx; else player.vx = 0;
+
+    // vertical collision
+    let ny = player.y + player.vy;
+    let collY = false;
+    for(let xx=0; xx<player.w; xx += TILE/2){
+      const tx = Math.floor((player.x + xx)/TILE);
+      const ty = Math.floor((ny + (player.vy>0?player.h:0))/TILE);
+      if(blockSolid(world.get(tx,ty))) { collY = true; if(player.vy>0) player.grounded = true; break; }
+    }
+    if(!collY){ player.y = ny; player.grounded=false; } else { if(player.vy>0) player.y = Math.floor((ny+player.h)/TILE)*TILE - player.h; player.vy = 0; }
+
+    // mining (right click)
+    if(player.mining && player.mineTarget){
+      player.mineProgress += dt * 0.08;
+      if(player.mineProgress >= player.mineMax){
+        const [tx,ty] = player.mineTarget;
+        collectMine(tx,ty);
+        spawnParticles(tx,ty);
+        player.mining=false; player.mineTarget=null; player.mineProgress=0;
+      } else {
+        if(Math.random() < 0.02) beep(440,40,'square');
+      }
+    }
+
+    // update drops (physics + pickup)
+    for(let i=drops.length-1;i>=0;i--){
+      const d = drops[i];
+      d.vy += 0.12;
+      d.x += d.vx; d.y += d.vy; d.ttl--;
+      const bx = Math.floor(d.x/TILE), by = Math.floor(d.y/TILE);
+      if(blockSolid(world.get(bx,by))){ d.vx *= 0.3; d.vy *= -0.2; d.y = by*TILE - 2; }
+      const px = player.x + player.w/2, py = player.y + player.h/2;
+      const d2 = (d.x - px)*(d.x - px) + (d.y - py)*(d.y - py);
+      if(d2 < 36*36){ inventory[d.tile] = (inventory[d.tile]||0) + 1; drops.splice(i,1); buildInventoryUI(); saveSlotState(); beep(900,80,'triangle'); }
+      else if(d.ttl <= 0) drops.splice(i,1);
+    }
+
+    // particles
+    for(let i=particles.length-1;i>=0;i--){
+      const p = particles[i];
+      p.life--; p.x += p.vx; p.y += p.vy; p.vy += 0.08;
+      if(p.life <= 0) particles.splice(i,1);
+    }
+
+    // mobs
+    updateMobs(dt);
+
+    // camera follow
+    camera.x += ((player.x + player.w/2) - (camera.x + W/2)) * 0.08;
+    camera.y += ((player.y + player.h/2) - (camera.y + H/2)) * 0.08;
+    camera.x = Math.max(0, Math.min(camera.x, WORLD_W*TILE - W));
+    camera.y = Math.max(0, Math.min(camera.y, WORLD_H*TILE - H));
+
+    updateHUD();
+  }
+
+  // rendering with lighting overlay
+  function render(){
+    // clear & sky
+    const dayFactor = (Math.cos(globalTime * 0.00025) * 0.5 + 0.5);
+    const top = lerpColor([120,188,230],[30,25,60], 1 - dayFactor); // bluish to dark
+    const bot = lerpColor([86,163,111],[6,6,18], 1 - dayFactor);
+    const grad = ctx.createLinearGradient(0,0,0,H); grad.addColorStop(0, `rgb(${top.join(',')})`); grad.addColorStop(1, `rgb(${bot.join(',')})`);
+    ctx.fillStyle = grad; ctx.fillRect(0,0,W,H);
+
+    // draw world tiles (visible region)
+    const sx = Math.floor(camera.x / TILE) - 1, ex = Math.ceil((camera.x + W) / TILE) + 1;
+    const sy = Math.floor(camera.y / TILE) - 1, ey = Math.ceil((camera.y + H) / TILE) + 1;
+    for(let y=sy; y<ey; y++){
+      for(let x=sx; x<ex; x++){
+        if(x<0||y<0||x>=WORLD_W||y>=WORLD_H) continue;
+        const id = world.get(x,y);
+        if(id === T.AIR) continue;
+        if(id === T.WATER){
+          ctx.globalAlpha = 0.85; ctx.fillStyle = '#3aaaff'; ctx.fillRect(x*TILE - camera.x, y*TILE - camera.y, TILE, TILE); ctx.globalAlpha = 1;
+        } else {
+          const tex = textures[id];
+          if(tex) ctx.drawImage(tex, x*TILE - camera.x, y*TILE - camera.y);
+          else { ctx.fillStyle='#000'; ctx.fillRect(x*TILE - camera.x, y*TILE - camera.y, TILE, TILE); }
+        }
+      }
+    }
+
+    // drops (items on ground)
+    for(const d of drops){
+      const tex = textures[d.tile];
+      if(tex) ctx.drawImage(tex, d.x - camera.x - 8, d.y - camera.y - 8, 16, 16);
+    }
+
+    // mobs (zombie sprite simple)
+    for(const m of mobs){
+      ctx.fillStyle = '#4b7b2a'; ctx.fillRect(m.x - camera.x, m.y - camera.y, m.w, m.h);
+      ctx.fillStyle = 'white'; ctx.fillRect(m.x - camera.x + 4, m.y - camera.y + 6, 6, 6); ctx.fillRect(m.x - camera.x + 14, m.y - camera.y + 6, 6, 6);
+    }
+
+    // player
+    ctx.fillStyle = '#ffd1a4'; ctx.beginPath(); ctx.ellipse(player.x + player.w/2 - camera.x, player.y + 10 - camera.y, 8,8,0,0,Math.PI*2); ctx.fill();
+    ctx.fillStyle = '#4169E1'; ctx.fillRect(player.x - camera.x, player.y - camera.y + 10, player.w, player.h - 10);
+
+    // particles
+    for(const p of particles){ ctx.fillStyle = p.color; ctx.globalAlpha = Math.min(1, p.life/25); ctx.fillRect(p.x - camera.x, p.y - camera.y, 3, 3); ctx.globalAlpha = 1; }
+
+    // mining progress bar
+    if(player.mining && player.mineTarget){
+      const [mx,my] = player.mineTarget;
+      const px = mx*TILE - camera.x, py = my*TILE - camera.y;
+      const w = (player.mineProgress / player.mineMax) * (TILE - 6);
+      ctx.fillStyle = 'rgba(255,215,0,0.9)'; ctx.fillRect(px + 3, py + TILE - 8, w, 6);
+      ctx.strokeStyle = 'rgba(0,0,0,0.6)'; ctx.strokeRect(px + 3, py + TILE - 8, TILE - 6, 6);
+    }
+
+    // LIGHTING overlay — darkness mask with lights cut out
+    // We'll render a black rectangle with alpha depending on global time, then cut radial gradients where lights are
+    const ambientDark = 1 - Math.max(0.15, (Math.cos(globalTime * 0.00025) * 0.5 + 0.5)); // night = 1, day ~0
+    ctx.save();
+    ctx.fillStyle = `rgba(0,0,0,${Math.min(0.85, ambientDark * 0.9)})`;
+    ctx.fillRect(0,0,W,H);
+
+    // create lighter circles using destination-out with radial gradient
+    ctx.globalCompositeOperation = 'destination-out';
+    // player light
+    const playerLightRadius = 140;
+    const lg = ctx.createRadialGradient(player.x - camera.x + player.w/2, player.y - camera.y + player.h/2, playerLightRadius * 0.25,
+                                       player.x - camera.x + player.w/2, player.y - camera.y + player.h/2, playerLightRadius);
+    lg.addColorStop(0, 'rgba(0,0,0,1)'); lg.addColorStop(1,'rgba(0,0,0,0)');
+    ctx.fillStyle = lg;
+    ctx.beginPath();
+    ctx.arc(player.x - camera.x + player.w/2, player.y - camera.y + player.h/2, playerLightRadius, 0, Math.PI*2);
+    ctx.fill();
+
+    // torch lights
+    for(let y=0;y<WORLD_H;y++){
+      for(let x=0;x<WORLD_W;x++){
+        if(world.get(x,y) === T.TORCH){
+          const tx = x*TILE - camera.x + TILE/2, ty = y*TILE - camera.y + TILE/2;
+          const r = 120;
+          const g = ctx.createRadialGradient(tx, ty, r*0.15, tx, ty, r);
+          g.addColorStop(0, 'rgba(0,0,0,1)'); g.addColorStop(1, 'rgba(0,0,0,0)');
+          ctx.fillStyle = g;
+          ctx.beginPath(); ctx.arc(tx, ty, r, 0, Math.PI*2); ctx.fill();
+        }
+      }
+    }
+    // restore blending
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.restore();
+
+    // hit flash
+    if(hitFlash > 0){
+      ctx.fillStyle = `rgba(255,0,0,${hitFlash})`; ctx.fillRect(0,0,W,H); hitFlash = Math.max(0, hitFlash - 0.03);
+    }
+  }
+
+  // helper lerp color
+  function lerpColor(a,b,t){ return a.map((v,i)=> Math.round(v + (b[i]-v)*t)); }
+
+  // update HUD
+  function updateHUD(){
+    healthVal.textContent = Math.max(0, Math.round(player.health));
+    toolNameEl.textContent = toolState.current || 'None';
+    toolDurEl.textContent = toolState.durability ? toolState.durability : '—';
+    enemyCountEl.textContent = mobs.length;
+  }
+
+  // spawn particles local
+  function spawnParticles(x,y,color='#cda86b'){ for(let i=0;i<10;i++) particles.push({ x:x*TILE + TILE/2, y:y*TILE + TILE/2, vx:(Math.random()-0.5)*2, vy:-1 - Math.random()*1.5, life: 20 + Math.random()*20, color }); }
+
+  // start a mining attempt
+  function startMine(){
+    const tx = Math.floor((mouseX + camera.x)/TILE), ty = Math.floor((mouseY + camera.y)/TILE);
+    const tile = world.get(tx,ty);
+    if(tile === T.AIR || tile === T.TORCH) return;
+    player.mining = true; player.mineTarget = [tx,ty]; player.mineProgress = 0;
+    const base = (tile === T.STONE || tile === T.COAL) ? 80 : 36;
+    let adjusted = base;
+    if(toolState.current && toolEffectiveness[toolState.current]){
+      const eff = toolEffectiveness[toolState.current];
+      if(eff.worksOn.includes(tile)) adjusted = Math.floor(base * eff.speedMul);
+    }
+    player.mineMax = Math.max(6, adjusted);
+  }
+
+  // craft UI / inventory helpers
+  function buildInventoryUI(){
+    invElem.innerHTML = '';
+    const list = [T.DIRT, T.GRASS, T.WOOD, T.COAL, 'planks','sticks','wooden_pickaxe','torch'];
+    list.forEach(k=>{
+      const slot = document.createElement('div'); slot.className='slot';
+      if(k === selectedSlot) slot.classList.add('selected');
+      const icon = document.createElement('canvas'); icon.width=icon.height=28;
+      const g = icon.getContext('2d'); g.imageSmoothingEnabled = false;
+      if(typeof k === 'number'){ if(textures[k]) g.drawImage(textures[k],0,0,28,28); }
+      else { g.fillStyle='#222'; g.fillRect(0,0,28,28); g.fillStyle='#fff'; g.font='8px monospace'; g.fillText(k.replace('_',' '),1,15); }
+      slot.appendChild(icon);
+      const cnt = document.createElement('div'); cnt.className='count'; cnt.textContent = inventory[k]||0;
+      slot.appendChild(cnt);
+      slot.onclick = ()=>{ selectedSlot = k; buildInventoryUI(); updateHUD(); };
+      invElem.appendChild(slot);
+    });
+  }
+  buildInventoryUI();
+
+  function buildCraftUI(){
+    recipeList.innerHTML = '';
+    recipes.forEach((r,i)=>{
+      const li = document.createElement('li'); li.style.cursor='pointer'; li.style.margin='6px 0';
+      li.textContent = r.name + ' ( ' + Object.entries(r.requires).map(([k,v])=>{
+        const label = typeof k==='number' ? ['Air','Dirt','Grass','Stone','Water','Wood','Leaves','Coal','Sand','Torch'][k] || k : k;
+        return `${v} ${label}`;
+      }).join(', ') + ' )';
+      li.onclick = ()=>{ selectedRecipeIndex = i; updateCraftUI(); };
+      recipeList.appendChild(li);
+    });
+  }
+  let selectedRecipeIndex = null;
+  function updateCraftUI(){ Array.from(recipeList.children).forEach((el,idx)=> el.style.background = (idx===selectedRecipeIndex)?'rgba(255,213,79,0.12)':'' ); craftBtn.disabled = (selectedRecipeIndex===null) || !canCraft(recipes[selectedRecipeIndex]); }
+  function canCraft(r){ for(const k in r.requires) if((inventory[k]||0) < r.requires[k]) return false; return true; }
+  craftBtn.addEventListener('click', ()=>{
+    if(selectedRecipeIndex===null) return;
+    const r = recipes[selectedRecipeIndex];
+    if(!canCraft(r)) return;
+    for(const k in r.requires) inventory[k] -= r.requires[k];
+    for(const k in r.produces) inventory[k] = (inventory[k]||0) + r.produces[k];
+    if(r.produces.wooden_pickaxe){ toolState.current = 'wooden_pickaxe'; toolState.durability = 60; inventory.wooden_pickaxe = (inventory.wooden_pickaxe||0)+1; }
+    buildInventoryUI(); updateHUD(); showToast('Crafted '+r.name); saveSlotState();
+  });
+  buildCraftUI();
+
+  // utility: save inventory & tools
+  function saveSlotState(){ try{ localStorage.setItem(SLOT_STATE_KEY, JSON.stringify({ inventory, toolState })); }catch(e){} }
+  const SLOT_STATE_KEY = '2dm_slot_state_v1';
+  (function loadSlotState(){ try{ const raw = localStorage.getItem(SLOT_STATE_KEY); if(raw){ const s=JSON.parse(raw); if(s.inventory) for(const k in s.inventory) inventory[k]=s.inventory[k]; if(s.toolState) { toolState.current=s.toolState.current; toolState.durability=s.toolState.durability; } buildInventoryUI(); updateHUD(); } }catch(e){} })();
+
+  // toggle fullscreen
+  function toggleFullscreen(){ if(!document.fullscreenElement) document.documentElement.requestFullscreen(); else document.exitFullscreen(); }
+
+  // small flash/hit effect exists via flashHit()
+
+  // helper: linear color lerp (already above)
+
+  // attach basic event for audio resume
+  document.addEventListener('click', ()=>{ if(audioCtx.state==='suspended') audioCtx.resume(); });
+
+  // helper: pick up any drops near player (double-click handled earlier)
+  // exposed for console dev
+  window.spawnZombie = spawnZombie;
+  window.world = world;
+  window.inventory = inventory;
+
+  // a couple convenience functions
+  function beep(freq, d, t){ try{ if(audioCtx.state==='suspended') audioCtx.resume(); const o = audioCtx.createOscillator(); const g = audioCtx.createGain(); o.type = t || 'sine'; o.frequency.value = freq; o.connect(g); g.connect(audioCtx.destination); g.gain.setValueAtTime(0.12, audioCtx.currentTime); o.start(); o.stop(audioCtx.currentTime + d/1000); } catch(e){} }
+
+  // minimal helpers used inside loops
+  function spawnParticles(x,y,color='#cda86b'){ for(let i=0;i<10;i++) particles.push({ x:x*TILE + TILE/2, y:y*TILE + TILE/2, vx:(Math.random()-0.5)*2, vy:-1 - Math.random()*1.5, life: 20 + Math.random()*20, color }); }
+
+  // tool effectiveness already defined earlier
+  const toolEffectiveness = { wooden_pickaxe: { speedMul: 0.45, worksOn: [T.STONE, T.COAL] } };
+
+  // main loop hooks were already set up; everything inside update/render above
+
+  // done
+})();
+</script>
+</body>
+</html>
